@@ -178,6 +178,30 @@ INFINITY_EMBEDDED_LINK_FLAG=""
 # Set by prepare_infinity_embedded: the staged file itself, for reporting.
 INFINITY_EMBEDDED_STAGED=""
 
+# ── text analyzer: C++ (default) or Rust ───────────────────────────────
+# The two carry the same C ABI (`RAGAnalyzer_*`), so the Go code above them is
+# identical and only the archive changes. `rust` selects the port in
+# infinitiflow/infinity `rust_engine/crates/analyzer-ffi`, built with cargo and
+# staged into .cache/rag-analyzer/; `cpp` keeps the in-tree CMake archive.
+#
+#   RAGFLOW_ANALYZER=rust            select the Rust analyzer (default: cpp)
+#   RAGFLOW_RAG_ANALYZER_LIB=...     a pre-built librag_analyzer.a; skips the
+#                                    build and the checkout discovery
+#   RAGFLOW_INFINITY_DIR=...         the Infinity checkout to build from (the
+#                                    same variable the embedded engine uses)
+RAGFLOW_ANALYZER="${RAGFLOW_ANALYZER:-cpp}"
+RAG_ANALYZER_RS_LIB="${RAGFLOW_RAG_ANALYZER_LIB:-}"
+RAG_ANALYZER_RS_PACKAGE="analyzer-ffi"
+RAG_ANALYZER_RS_STAGE="$PROJECT_ROOT/.cache/rag-analyzer"
+# Set by prepare_rag_analyzer_rs: the archive the Go link names.
+RAG_ANALYZER_RS_LINK_FLAG=""
+
+if [ "$RAGFLOW_ANALYZER" = "rust" ]; then
+    GO_BUILD_TAGS="$GO_BUILD_TAGS,rust_analyzer"
+    EXTRA_TAGS_COMMA="$EXTRA_TAGS_COMMA,rust_analyzer"
+    EXTRA_TAGS_SPACE="$EXTRA_TAGS_SPACE rust_analyzer"
+fi
+
 # onnxruntime native library settings — static linking for the in-process
 # (Go) DeepDoc backend. libonnxruntime*.a is linked into the server binary
 # (--undefined=OrtGetApiBase + --dynamic-list, no --whole-archive); OrtGetApiBase
@@ -623,6 +647,14 @@ check_cpp_deps() {
     print_section "Checking c++ dependencies"
 
     drop_stale_toolchain_env
+
+    # With the Rust analyzer there is no C++ tokenizer to build: no cmake, no
+    # clang++, no pcre2. Say so rather than probing tools the build will not use.
+    if [ "$RAGFLOW_ANALYZER" = "rust" ]; then
+        echo "✓ Analyzer: Rust (RAGFLOW_ANALYZER=rust); the C++ tokenizer is not built"
+        echo "✓ Required tools are available"
+        return 0
+    fi
 
     command -v cmake >/dev/null 2>&1 || { echo -e "${RED}Error: cmake is required but not installed.${NC}"; exit 1; }
     # Linux and macOS build the tokenizer with clang++. Windows cannot: cgo links
@@ -1347,41 +1379,48 @@ build_go_binaries() {
     cd "$PROJECT_ROOT"
 
     # Check if the tokenizer library exists. Windows builds it as a DLL, so the
-    # Go link consumes the import library and the artifact name differs.
-    local tokenizer_lib="$BUILD_DIR/librag_tokenizer_c_api.a"
-    if [ "$TARGET_OS" = "windows" ]; then
-        tokenizer_lib="$BUILD_DIR/librag_tokenizer_c_api.dll.a"
-    fi
-    if [ ! -f "$tokenizer_lib" ]; then
-        echo -e "${RED}Error: $(basename "$tokenizer_lib") not found. Run with --cpp first.${NC}"
-        exit 1
-    fi
-
-    if [ "$TARGET_OS" = "windows" ]; then
-        # Windows has no system pcre2 to probe for: the tokenizer already links
-        # the static archive staged into the C++ build dir, which is what the Go
-        # link appends (see setup_cgo_env).
-        if [ -f "${BUILD_DIR}/libpcre2-8.a" ]; then
-            echo "✓ pcre2 static archive staged in ${BUILD_DIR}"
-        else
-            echo -e "${RED}Error: ${BUILD_DIR}/libpcre2-8.a is missing.${NC}" >&2
-            return 1
-        fi
-    elif check_pcre2; then
-        echo "✓ pcre2 library found"
+    # Go link consumes the import library and the artifact name differs. With
+    # the Rust analyzer there is no C++ archive: the Rust one is staged and put
+    # on CGO_LDFLAGS by ensure_rag_analyzer_rs_staged below, and pcre2 is not
+    # linked at all.
+    if [ "$RAGFLOW_ANALYZER" = "rust" ]; then
+        echo "✓ Analyzer: Rust (no C++ tokenizer archive)"
     else
-        install_cmd="$(detect_pcre2_install_cmd)"
-        if [ -z "$install_cmd" ]; then
-            echo -e "${RED}Error: libpcre2-8 not found and no supported package manager detected.${NC}"
-            echo "Please install pcre2 development files manually."
+        local tokenizer_lib="$BUILD_DIR/librag_tokenizer_c_api.a"
+        if [ "$TARGET_OS" = "windows" ]; then
+            tokenizer_lib="$BUILD_DIR/librag_tokenizer_c_api.dll.a"
+        fi
+        if [ ! -f "$tokenizer_lib" ]; then
+            echo -e "${RED}Error: $(basename "$tokenizer_lib") not found. Run with --cpp first.${NC}"
             exit 1
         fi
-        if [ "$(uname)" = "Darwin" ]; then
-            echo -e "${RED}Error: libpcre2-8 not found. Install with: $install_cmd${NC}"
-            exit 1
+
+        if [ "$TARGET_OS" = "windows" ]; then
+            # Windows has no system pcre2 to probe for: the tokenizer already links
+            # the static archive staged into the C++ build dir, which is what the Go
+            # link appends (see setup_cgo_env).
+            if [ -f "${BUILD_DIR}/libpcre2-8.a" ]; then
+                echo "✓ pcre2 static archive staged in ${BUILD_DIR}"
+            else
+                echo -e "${RED}Error: ${BUILD_DIR}/libpcre2-8.a is missing.${NC}" >&2
+                return 1
+            fi
+        elif check_pcre2; then
+            echo "✓ pcre2 library found"
+        else
+            install_cmd="$(detect_pcre2_install_cmd)"
+            if [ -z "$install_cmd" ]; then
+                echo -e "${RED}Error: libpcre2-8 not found and no supported package manager detected.${NC}"
+                echo "Please install pcre2 development files manually."
+                exit 1
+            fi
+            if [ "$(uname)" = "Darwin" ]; then
+                echo -e "${RED}Error: libpcre2-8 not found. Install with: $install_cmd${NC}"
+                exit 1
+            fi
+            echo -e "${YELLOW}Warning: libpcre2-8 not found. Installing with: $install_cmd${NC}"
+            eval "$install_cmd"
         fi
-        echo -e "${YELLOW}Warning: libpcre2-8 not found. Installing with: $install_cmd${NC}"
-        eval "$install_cmd"
     fi
 
     setup_cgo_env
@@ -1464,6 +1503,18 @@ build_desktop() {
     build_go_binaries "desktop" "$GO_BUILD_TAGS,desktop" \
         "$RAGFLOW_DESKTOP_BINARY" "$RAGFLOW_DESKTOP_CLI_BINARY" || return 1
     link_desktop_resources
+}
+
+# Build/stage the Rust analyzer without building Go. Useful on its own after
+# updating the Infinity checkout (RAGFLOW_ANALYZER=rust changes what the next
+# Go build links).
+prepare_rag_analyzer() {
+    [ "$RAGFLOW_ANALYZER" = "rust" ] || {
+        echo "RAGFLOW_ANALYZER=${RAGFLOW_ANALYZER}; nothing to stage (set it to 'rust')."
+        return 0
+    }
+    prepare_rag_analyzer_rs || exit 1
+    echo "Staged: ${RAG_ANALYZER_RS_LINK_FLAG}"
 }
 
 # The analyzer dictionaries, OpenCC, WordNet and the spaCy models are a data
@@ -1933,6 +1984,189 @@ ensure_infinity_embedded_staged() {
     fi
 }
 
+# ── Rust analyzer (RAGFLOW_ANALYZER=rust) ──────────────────────────────
+# Mirrors the embedded-engine resolution above: an explicit prebuilt archive
+# wins, then a pre-seeded user cache, then a checkout that cargo builds. The
+# archive is staged into .cache/rag-analyzer so a rebuild changes the link flag
+# string and Go relinks; see the comment on prepare_infinity_embedded for why a
+# stable path would not.
+_rag_analyzer_rs_lib_in() {
+    local dir="$1"
+    [ -d "$dir" ] || return 1
+    local names=("librag_analyzer.a" "rag_analyzer.lib")
+    local candidate
+    for candidate in "${names[@]}"; do
+        if [ -f "${dir}/${candidate}" ]; then
+            printf '%s\n' "${dir}/${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+build_rag_analyzer_rs() {
+    local root target lib jobs
+    if ! root="$(infinity_engine_root)"; then
+        echo -e "${RED}Error: no Infinity checkout to build the Rust analyzer from.${NC}" >&2
+        echo "  Point RAGFLOW_INFINITY_DIR at infinitiflow/infinity (or its rust_engine/)," >&2
+        echo "  or set RAGFLOW_RAG_ANALYZER_LIB to a pre-built librag_analyzer.a." >&2
+        return 1
+    fi
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo -e "${RED}Error: cargo is required to build the Rust analyzer.${NC}" >&2
+        echo "  Install Rust (https://rustup.rs); the checkout's rust-toolchain.toml" >&2
+        echo "  pins the toolchain. A host without Rust can set" >&2
+        echo "  RAGFLOW_RAG_ANALYZER_LIB to a pre-built librag_analyzer.a." >&2
+        return 1
+    fi
+    jobs="${RAGFLOW_INFINITY_CARGO_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)}"
+    print_section "Building Rust analyzer (${RAG_ANALYZER_RS_PACKAGE})" >&2
+    echo "  checkout: ${root}" >&2
+    local cargo_target_args=()
+    if [ -n "$INFINITY_CARGO_TARGET" ]; then
+        cargo_target_args=(--target "$INFINITY_CARGO_TARGET")
+        echo "  target: ${INFINITY_CARGO_TARGET}" >&2
+    fi
+    ( cd "$root" && cargo build --release -p "$RAG_ANALYZER_RS_PACKAGE" --jobs "$jobs" "${cargo_target_args[@]}" ) >&2 || {
+        echo -e "${RED}Error: cargo build -p ${RAG_ANALYZER_RS_PACKAGE} failed.${NC}" >&2
+        echo "  Reproduce it directly:" >&2
+        echo "    cd ${root} && cargo build --release -p ${RAG_ANALYZER_RS_PACKAGE} ${cargo_target_args[*]}" >&2
+        return 1
+    }
+    if ! target="$(infinity_embedded_target_dir)"; then
+        return 1
+    fi
+    if ! lib="$(_rag_analyzer_rs_lib_in "$target")"; then
+        echo -e "${RED}Error: cargo reported success but no analyzer archive is in ${target}.${NC}" >&2
+        return 1
+    fi
+    RAG_ANALYZER_RS_BUILT_LIB="$lib"
+    return 0
+}
+
+# Resolve the Rust analyzer archive: explicit path, then user cache, then build.
+rag_analyzer_rs_lib() {
+    local lib root
+    if [ -n "$RAG_ANALYZER_RS_LIB" ]; then
+        if [ ! -f "$RAG_ANALYZER_RS_LIB" ]; then
+            echo -e "${RED}Error: RAGFLOW_RAG_ANALYZER_LIB points at a missing file:${NC}" >&2
+            echo "  ${RAG_ANALYZER_RS_LIB}" >&2
+            return 1
+        fi
+        case "$RAG_ANALYZER_RS_LIB" in
+            *.a|*.lib) ;;
+            *)
+                echo -e "${RED}Error: RAGFLOW_RAG_ANALYZER_LIB is not a static archive.${NC}" >&2
+                echo "  Point it at librag_analyzer.a (cargo build --release -p ${RAG_ANALYZER_RS_PACKAGE})." >&2
+                return 1
+                ;;
+        esac
+        printf '%s\n' "$RAG_ANALYZER_RS_LIB"
+        return 0
+    fi
+    if lib="$(_rag_analyzer_rs_lib_in "${NATIVE_LIBS_DIR}/rag-analyzer/lib")"; then
+        printf '%s\n' "$lib"
+        return 0
+    fi
+    if ! root="$(infinity_engine_root)"; then
+        echo -e "${RED}Error: no Infinity checkout and no pre-built Rust analyzer archive.${NC}" >&2
+        echo "  Point RAGFLOW_INFINITY_DIR at infinitiflow/infinity (or its rust_engine/)," >&2
+        echo "  set RAGFLOW_RAG_ANALYZER_LIB to a pre-built librag_analyzer.a, or" >&2
+        echo "  pre-seed ${NATIVE_LIBS_DIR}/rag-analyzer/lib." >&2
+        return 1
+    fi
+    if lib="$(_rag_analyzer_rs_lib_in "${root}/target/$(_infinity_release_subdir)")"; then
+        printf '%s\n' "$lib"
+        return 0
+    fi
+    build_rag_analyzer_rs || return 1
+    printf '%s\n' "$RAG_ANALYZER_RS_BUILT_LIB"
+}
+
+# Prepare the archive the Go link consumes, on a copy so the checkout's cargo
+# output stays pristine. A Rust staticlib carries .llvmbc/.llvmcmd from its
+# rlib members (and .linker-options from any C++ objects bundled in); Go 1.27+
+# refuses an archive named in #cgo LDFLAGS that still has them. Mach-O links as
+# cargo leaves it.
+_rag_analyzer_rs_stage_archive() {
+    local src="$1" dir="$2"
+    local staged="${dir}/librag_analyzer.a"
+    local tmp="${staged}.tmp"
+    if [ -f "$staged" ]; then
+        printf '%s\n' "$staged"
+        return 0
+    fi
+    cp -f "$src" "$tmp" || return 1
+    chmod u+w "$tmp"
+    if [ "$(uname -s)" != "Darwin" ]; then
+        local objcopy_bin=""
+        if command -v objcopy >/dev/null 2>&1; then
+            objcopy_bin=objcopy
+        elif command -v llvm-objcopy >/dev/null 2>&1; then
+            objcopy_bin=llvm-objcopy
+        else
+            echo -e "${RED}Error: objcopy is required to prepare the analyzer archive.${NC}" >&2
+            rm -f "$tmp"
+            return 1
+        fi
+        "$objcopy_bin" --remove-section=.llvmbc --remove-section=.llvmcmd \
+            --remove-section=.linker-options "$tmp" || {
+            echo -e "${RED}Error: could not strip the LLVM sections from the analyzer archive.${NC}" >&2
+            rm -f "$tmp"
+            return 1
+        }
+    fi
+    mv -f "$tmp" "$staged"
+    printf '%s\n' "$staged"
+}
+
+# Stage the Rust analyzer and record the path the Go link names explicitly.
+prepare_rag_analyzer_rs() {
+    local lib stamp key dir staged
+    if ! lib="$(rag_analyzer_rs_lib)"; then
+        echo -e "${RED}Error: RAGFLOW_ANALYZER=rust needs Infinity's Rust analyzer.${NC}" >&2
+        return 1
+    fi
+    stamp="$(stat -c '%s-%Y' "$lib" 2>/dev/null || stat -f '%z-%m' "$lib" 2>/dev/null)"
+    [ -n "$stamp" ] || stamp="unknown"
+    # v1: bump it when the transformations above change, so a stale staged copy
+    # is never reused.
+    key="static-v1-${stamp}"
+    dir="${RAG_ANALYZER_RS_STAGE}/${key}"
+    mkdir -p "$dir"
+    staged="$(_rag_analyzer_rs_stage_archive "$lib" "$dir")" || return 1
+    # Drop a dynamic copy an older run left: the link is always static.
+    rm -f "${RAG_ANALYZER_RS_STAGE}/librag_analyzer.so" \
+        "${RAG_ANALYZER_RS_STAGE}/librag_analyzer.dylib" \
+        "${RAG_ANALYZER_RS_STAGE}/rag_analyzer.dll" 2>/dev/null || true
+    if [ "$TARGET_OS" = "windows" ]; then
+        rm -f "${RAG_ANALYZER_RS_STAGE}/librag_analyzer.a"
+    else
+        ln -sfn "$staged" "${RAG_ANALYZER_RS_STAGE}/librag_analyzer.a" 2>/dev/null ||
+            echo -e "${YELLOW}Warning: could not publish ${RAG_ANALYZER_RS_STAGE}/librag_analyzer.a; the link flag names $staged directly.${NC}" >&2
+    fi
+    RAG_ANALYZER_RS_LINK_FLAG="$staged"
+    echo -e "${GREEN}✓ Rust analyzer (static): $lib${NC}" >&2
+    find "$RAG_ANALYZER_RS_STAGE" -mindepth 1 -maxdepth 1 -type d \
+        ! -name "$key" -exec rm -rf {} + 2>/dev/null || true
+    return 0
+}
+
+# Stage the Rust analyzer and put its path on the Go link, unless this run
+# already did. The C ABI's own symbols are not renamed here: the C++ archive
+# defines the same names, so the two can never share one link — the build tag
+# rust_analyzer selects exactly one of them (internal/binding).
+ensure_rag_analyzer_rs_staged() {
+    [ "$RAGFLOW_ANALYZER" = "rust" ] || return 0
+    [ -n "$RAG_ANALYZER_RS_LINK_FLAG" ] || prepare_rag_analyzer_rs || return 1
+    local link_flag
+    link_flag="$(native_path "$RAG_ANALYZER_RS_LINK_FLAG")"
+    case " ${CGO_LDFLAGS} " in
+        *" ${link_flag} "*) ;;
+        *) export CGO_LDFLAGS="$CGO_LDFLAGS ${link_flag}" ;;
+    esac
+}
+
 # Print the path of a libpdf_oxide.a that links next to liboffice_oxide.a on
 # macOS. pdf_oxide bundles its own office_oxide and Rust runtime, and ld64 has
 # no --allow-multiple-definition, so the symbols both archives define are
@@ -2206,6 +2440,20 @@ setup_cgo_env() {
         setup_ee_cgo_env || return 1
     fi
 
+    # ── Rust analyzer (re-)stage ───────────────────────────────────────
+    # setup_cgo_env is the one place every Go-invoking path calls, so the archive
+    # is re-checked here. ensure_rag_analyzer_rs_staged is a no-op with the C++
+    # analyzer and returns immediately once this run has staged the archive.
+    ensure_rag_analyzer_rs_staged || return 1
+
+    # `--test` with RAGFLOW_GO_TAGS=desktop compiles internal/desktop, which
+    # links the embedded engine from CGO_LDFLAGS. --desktop stages it itself
+    # before build_go_binaries, so this only covers the test path; the call is
+    # idempotent and returns immediately once the flag is on CGO_LDFLAGS.
+    case ",${GO_BUILD_TAGS}," in
+        *,desktop,*) ensure_infinity_embedded_staged || return 1 ;;
+    esac
+
     # ── platform-specific system libraries ────────────────────────────
     case "$(uname -s)" in
         MINGW*|MSYS*|CYGWIN*)
@@ -2417,6 +2665,11 @@ OPTIONS:
                     checkout), runs `cargo build --release -p embedded-ffi` and
                     stages a private copy of the resulting static archive in
                     .cache/infinity-embedded.
+    --rag-analyzer  Build/refresh the Rust text analyzer and stage it, without
+                    building Go (only with RAGFLOW_ANALYZER=rust; a no-op
+                    otherwise). Runs `cargo build --release -p analyzer-ffi`
+                    from the Infinity checkout and stages
+                    .cache/rag-analyzer/librag_analyzer.a.
     --test, -t      Run Go unit tests (no build tag). Sets up the CGO env and
                     native static libs (office_oxide/pdfium/pdf_oxide) needed to
                     build (same contract as the Go tier table in AGENTS.md).
@@ -2499,7 +2752,24 @@ ENVIRONMENT:
     RAGFLOW_INFINITY_EMBEDDED_LIB=...   # use this pre-built libinfinity_embedded.a
     RAGFLOW_INFINITY_SKIP_BUILD=1       # never run cargo; reuse an existing artifact
     RAGFLOW_INFINITY_CARGO_JOBS=N       # cargo --jobs (default: CPU count)
+
+    # Text analyzer. Both carry the same C ABI; the build tag selects the link.
+    #   cpp  (default)  the in-tree C++ tokenizer archive, built by --cpp.
+    #   rust            Infinity's analyzer-ffi, a Rust static archive.
+    RAGFLOW_ANALYZER=rust               # switch to the Rust analyzer
+    RAGFLOW_RAG_ANALYZER_LIB=...        # pre-built librag_analyzer.a (skips build)
 EOF
+}
+
+# Build the analyzer the build is configured for. One entry point so --all,
+# --cpp and --run cannot drift: `cpp` runs the CMake archive, `rust` stages the
+# cargo archive (and builds it when the checkout has no fresh artifact).
+build_analyzer() {
+    if [ "$RAGFLOW_ANALYZER" = "rust" ]; then
+        prepare_rag_analyzer_rs
+    else
+        build_cpp
+    fi
 }
 
 # Main function
@@ -2515,10 +2785,20 @@ main() {
 
     case "${args[0]:-}" in
         --cpp|-c)
+            if [ "$RAGFLOW_ANALYZER" = "rust" ]; then
+                echo "RAGFLOW_ANALYZER=rust: nothing to build here — the Go link uses the Rust analyzer." >&2
+                echo "  Unset RAGFLOW_ANALYZER (or set it to cpp) to build the C++ tokenizer archive." >&2
+                exit 0
+            fi
             check_cpp_deps
             build_cpp
             ;;
         --cpp-test)
+            if [ "$RAGFLOW_ANALYZER" = "rust" ]; then
+                echo "RAGFLOW_ANALYZER=rust: the C++ tokenizer test target is not part of a Rust build." >&2
+                echo "  Run without RAGFLOW_ANALYZER=rust (or with it set to cpp) to build and test the C++ archive." >&2
+                exit 1
+            fi
             check_cpp_deps
             build_cpp_test
             ;;
@@ -2538,6 +2818,9 @@ main() {
             # the staged artifact and links it without rebuilding anything.
             prepare_infinity_embedded || exit 1
             echo "Staged: ${INFINITY_EMBEDDED_STAGED}"
+            ;;
+        --rag-analyzer)
+            prepare_rag_analyzer
             ;;
         --test|-t)
             check_go_deps
@@ -2623,7 +2906,7 @@ main() {
         --run|-r)
             check_cpp_deps
             check_go_deps
-            build_cpp
+            build_analyzer
             build_go
             run "${args[@]:1}"
             ;;
@@ -2633,7 +2916,7 @@ main() {
         --all|-a|"")
             check_cpp_deps
             check_go_deps
-            build_cpp
+            build_analyzer
             build_go
             echo -e "\n${GREEN}=== Build completed successfully! ===${NC}"
             echo "Binary: $RAGFLOW_SERVER_BINARY, $RAGFLOW_CLI_BINARY"
