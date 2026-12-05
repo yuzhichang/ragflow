@@ -20,18 +20,15 @@ package rag_analyzer
 
 /*
 #cgo CXXFLAGS: -std=c++20 -I${SRCDIR}/..
-#cgo linux LDFLAGS: ${SRCDIR}/cpp/cmake-build-release/librag_tokenizer_c_api.a -lstdc++ -lm -lpthread -lpcre2-8
-// macOS links the static pcre2 the CMake build stages next to the tokenizer
-// archive: cgo cannot search library paths, and naming a Homebrew prefix here
-// breaks every host whose Homebrew lives elsewhere.
-#cgo darwin LDFLAGS: ${SRCDIR}/cpp/cmake-build-release/librag_tokenizer_c_api.a -lstdc++ -lm -lpthread ${SRCDIR}/cpp/cmake-build-release/libpcre2-8.a
-// Windows links the import library of the tokenizer DLL: Go assembles the PE
-// image itself, so a statically linked C++ archive never gets MinGW's CRT
-// startup and faults once the analyzer allocates its dictionary. The DLL runs
-// its own startup, and pcre2/libstdc++ are resolved inside it — nothing but the
-// extern "C" entry points crosses the boundary here. The DLL itself has to sit
-// beside the executable (see build.sh, which copies it next to the Go binary).
-#cgo windows LDFLAGS: ${SRCDIR}/cpp/cmake-build-release/librag_tokenizer_c_api.dll.a
+
+// The link flags live in a sibling file so the C++ archive and the Rust
+// analyzer never end up in the same link: cgo merges the #cgo directives of
+// every file in the package, and neither library's symbols may be renamed
+// here, so the choice has to be a build tag rather than a link-time decision.
+//   !rust_analyzer -> rag_analyzer_link_cpp.go  (the C++ tokenizer archive)
+//   rust_analyzer  -> rag_analyzer_link_rust.go (librag_analyzer.a)
+// The declarations below stay in this file because a cgo preamble is visible
+// only to the Go file it sits in (verified with the compiler, not assumed).
 
 #include <stdlib.h>
 #include "cpp/rag_analyzer_c_api.h"
